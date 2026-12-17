@@ -10,6 +10,11 @@
 import AVFoundation
 
 final class AudioEngineChain {
+    /// How long to let the output hardware settle after it stopped the engine
+    /// before restarting. Also gives a host that pauses on an output device
+    /// change time to do so, before anything plays on the new device.
+    static let restartDelay: TimeInterval = 0.3
+
     let engine = AVAudioEngine()
     let playerNode = AVAudioPlayerNode()
     private let boostEQ = AVAudioUnitEQ(numberOfBands: 0)

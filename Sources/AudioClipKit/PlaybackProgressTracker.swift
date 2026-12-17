@@ -14,11 +14,17 @@ final class PlaybackProgressTracker {
     private var trackStartDate: Date?
     private var accumulatedSeconds: Double = 0
 
-    /// Starts the clock immediately — for a clip that begins playing now.
-    func beginTrack(duration: Double) {
+    /// Starts the clock immediately — for a clip that begins playing now,
+    /// `offset` seconds in.
+    func beginTrack(duration: Double, offset: Double = 0) {
         self.duration = duration
-        accumulatedSeconds = 0
+        accumulatedSeconds = offset
         trackStartDate = Date()
+    }
+
+    /// Seconds played so far, whether or not the clock is running.
+    var elapsedSeconds: Double {
+        accumulatedSeconds + (trackStartDate.map { Date().timeIntervalSince($0) } ?? 0)
     }
 
     /// Records the duration but leaves the clock stopped — for a clip

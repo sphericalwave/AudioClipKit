@@ -66,6 +66,9 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
     private var currentDuration: Double = 0
     private var progressTimer: Timer?
     private var gapWaiting = false
+    /// Set when an output hardware change stopped the engine, which drops the
+    /// scheduled audio. The current clip then has to be scheduled again.
+    private var scheduleLost = false
 
     public init(
         clips: [Clip],
@@ -117,6 +120,7 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
         nowPlayingClip = nil
         nextTrackAt = nil
         progressTracker.reset()
+        scheduleLost = false
     }
 
     public func pause() {
@@ -141,7 +145,9 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
         guard isPaused else { return }
         isPaused = false
         isPlaying = true
-        if currentFile != nil, progressTracker.isMidTrack {
+        if scheduleLost, currentFile != nil, let clip = currentClip {
+            playClip(clip, offset: progressTracker.elapsedSeconds)
+        } else if currentFile != nil, progressTracker.isMidTrack {
             chain.start(onError: { [weak self] e in self?.log("[engine] start failed: \(e)") })
             chain.playerNode.play()
             progressTracker.resume()
@@ -215,11 +221,14 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
         }
     }
 
-    private func playClip(_ clip: Clip) {
+    /// Plays `clip`, starting `offset` seconds in.
+    private func playClip(_ clip: Clip, offset: Double = 0) {
         stopProgressTimer()
         chain.playerNode.stop()
         currentFile = nil
         nextTrackAt = nil
+        gapWaiting = false
+        scheduleLost = false
         progressTracker.reset()
 
         guard let url = clip.audioURL() else {
@@ -252,12 +261,22 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
                 // auto-stops itself in the meantime — re-verify right at the
                 // play call instead of trusting the state from above.
                 self.chain.start(onError: { e in self.log("[engine] restart before play failed: \(e)") })
+                // Playing on a stopped engine raises an Objective-C exception.
+                guard self.chain.engine.isRunning else {
+                    self.scheduleLost = true
+                    self.pause()
+                    return
+                }
                 self.applyNextPan()
-                self.chain.playerNode.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                let startFrame = AVAudioFramePosition(offset * file.processingFormat.sampleRate)
+                let frames = max(1, file.length - startFrame)
+                self.chain.playerNode.scheduleSegment(file, startingFrame: file.length - frames,
+                                                      frameCount: AVAudioFrameCount(frames), at: nil,
+                                                      completionCallbackType: .dataPlayedBack) { [weak self] _ in
                     DispatchQueue.main.async { self?.clipDidFinishPlaying() }
                 }
                 self.chain.playerNode.play()
-                self.progressTracker.beginTrack(duration: duration)
+                self.progressTracker.beginTrack(duration: duration, offset: offset)
                 self.startProgressTimer()
             }
             if coldStart {
@@ -273,6 +292,19 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
     }
 
     private func clipDidFinishPlaying() {
+        // A stopped engine also reports its clip as finished. That clip was
+        // cut off, not played: don't count it or move on.
+        if currentFile != nil, !chain.engine.isRunning {
+            log("engine stopped mid-clip — \(diagnosticDescription)")
+            scheduleLost = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + AudioEngineChain.restartDelay) { [weak self] in
+                guard let self, self.scheduleLost, self.isPlaying, let clip = self.currentClip else { return }
+                self.nowPlayingClip = clip
+                self.playClip(clip, offset: self.progressTracker.elapsedSeconds)
+            }
+            return
+        }
+
         if let clip = currentClip {
             onClipFinished?(clip)
         }
