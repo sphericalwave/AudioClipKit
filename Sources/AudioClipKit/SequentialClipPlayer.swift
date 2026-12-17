@@ -84,6 +84,9 @@ public final class SequentialClipPlayer: NSObject, ObservableObject {
     private var currentDuration: Double = 0
     private var progressTimer: Timer?
     private var isPaused = false
+    /// Set when an output hardware change stopped the engine while paused,
+    /// which drops the scheduled audio: resuming has to schedule it again.
+    private var scheduleLost = false
 
     // Silent-gap state between clips. `pendingIndex` is non-nil only while
     // waiting out a gap before `startClip(at:)` for that index.
@@ -241,8 +244,15 @@ public final class SequentialClipPlayer: NSObject, ObservableObject {
         }
         guard currentFile != nil else { return }
         AudioSessionConfigurator.configureForPlayback()
+        if scheduleLost { connectChain() }
         guard startEngine() else {
             log("resume aborted — engine would not start \(diagnosticDescription)")
+            return
+        }
+        if scheduleLost {
+            startClip(at: currentIndex,
+                      offset: min(accumulatedSeconds, max(currentDuration - 0.1, 0)),
+                      resuming: true)
             return
         }
         playerNode.play()
@@ -267,6 +277,7 @@ public final class SequentialClipPlayer: NSObject, ObservableObject {
         isPaused = false
         progress = 0
         currentFile = nil
+        scheduleLost = false
         trackStartDate = nil
         accumulatedSeconds = 0
         estimatedEndDate = nil
@@ -294,6 +305,7 @@ public final class SequentialClipPlayer: NSObject, ObservableObject {
         generation += 1
         let token = generation
         currentFile = file
+        scheduleLost = false
         currentDuration = Double(file.length) / file.processingFormat.sampleRate
 
         guard startEngine() else {
@@ -309,6 +321,12 @@ public final class SequentialClipPlayer: NSObject, ObservableObject {
         let advanceWhenFinished: (AVAudioPlayerNodeCompletionCallbackType) -> Void = { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, token == self.generation else { return }
+                // A stopped engine also reports its clip as finished. That
+                // clip was cut off, not played, so don't move on.
+                guard self.engine.isRunning else {
+                    self.scheduleLost = true
+                    return
+                }
                 self.advance()
             }
         }
@@ -452,8 +470,14 @@ public final class SequentialClipPlayer: NSObject, ObservableObject {
 
     @objc private func handleConfigurationChange(_ note: Notification) {
         // Posted on whatever thread the audio system is on; everything below
-        // touches @Published state and the engine graph.
-        DispatchQueue.main.async { [weak self] in
+        // touches @Published state and the engine graph. On the Mac, wait a
+        // beat first (see `restartDelay`).
+        #if os(macOS)
+        let delay = AudioEngineChain.restartDelay
+        #else
+        let delay: TimeInterval = 0
+        #endif
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             let wasPlaying = self.isPlaying
             let elapsed = self.accumulatedSeconds
@@ -467,12 +491,15 @@ public final class SequentialClipPlayer: NSObject, ObservableObject {
 
             // The old connections were made against hardware that's gone.
             guard self.connectChain() else {
-                self.isPlaying = false
-                self.estimatedEndDate = nil
-                self.stopProgressTimer()
+                self.pause()
+                self.scheduleLost = true
                 return
             }
-            guard wasPlaying, self.pendingIndex == nil else { return }
+            guard wasPlaying else {
+                self.scheduleLost = self.isPaused
+                return
+            }
+            guard self.pendingIndex == nil else { return }
             self.startClip(at: self.currentIndex,
                            offset: min(max(elapsed, 0), self.currentDuration),
                            resuming: true)
