@@ -30,16 +30,16 @@ final class PlaybackProgressTracker {
     /// Records the duration but leaves the clock stopped — for a clip
     /// scheduled to start at a future audio-clock time (a gap). Call
     /// `markStarted()` once it's actually audible.
-    func prepareDuration(_ duration: Double) {
+    func prepareDuration(_ duration: Double, offset: Double = 0) {
         self.duration = duration
-        accumulatedSeconds = 0
+        accumulatedSeconds = offset
         trackStartDate = nil
     }
 
-    /// Starts the clock from zero — the scheduled clip has become audible.
-    func markStarted() {
+    /// Starts the clock from zero — the scheduled clip became audible at `date`.
+    func markStarted(at date: Date = Date()) {
         accumulatedSeconds = 0
-        trackStartDate = Date()
+        trackStartDate = date
     }
 
     func pause() {

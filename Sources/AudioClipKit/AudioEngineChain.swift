@@ -15,9 +15,9 @@ final class AudioEngineChain {
     /// change time to do so, before anything plays on the new device.
     static let restartDelay: TimeInterval = 0.3
 
-    let engine = AVAudioEngine()
-    let playerNode = AVAudioPlayerNode()
-    private let boostEQ = AVAudioUnitEQ(numberOfBands: 0)
+    private(set) var engine = AVAudioEngine()
+    private(set) var playerNode = AVAudioPlayerNode()
+    private var boostEQ = AVAudioUnitEQ(numberOfBands: 0)
 
     var gain: Float = 1.0 {
         didSet { boostEQ.globalGain = linearToDB(gain) }
@@ -46,9 +46,16 @@ final class AudioEngineChain {
         catch { onError(error) }
     }
 
+    /// A media-services reset leaves every audio object dead: replace them.
+    func rebuild() {
+        engine = AVAudioEngine()
+        playerNode = AVAudioPlayerNode()
+        boostEQ = AVAudioUnitEQ(numberOfBands: 0)
+        setup()
+    }
+
     /// Stops the node and engine, resets, and reattaches — so `start()` works
-    /// again afterwards. Used for full teardown and for rebuilding after a
-    /// media-services reset.
+    /// again afterwards.
     func fullStop() {
         playerNode.stop()
         if engine.isRunning { engine.stop() }

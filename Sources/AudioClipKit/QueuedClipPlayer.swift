@@ -43,13 +43,14 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
     public var onClipFinished: ((Clip) -> Void)?
     /// Diagnostic sink. Assign to route logs into a host's logger.
     public var log: (String) -> Void = { _ in } {
-        didSet { sessionObserver.log = log }
+        didSet { resumer.log = log }
     }
 
     private let chain = AudioEngineChain()
     private let gapScheduler: GapScheduler
     private let progressTracker = PlaybackProgressTracker()
     private let sessionObserver = PlaybackSessionObserver()
+    let resumer = InterruptionResumer()
 
     private var allClips: [Clip]
     private var stack: [Clip]
@@ -69,6 +70,17 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
     /// Set when an output hardware change stopped the engine, which drops the
     /// scheduled audio. The current clip then has to be scheduled again.
     private var scheduleLost = false
+    /// Changes whenever new audio replaces what was scheduled, so a finish
+    /// report for the old audio can't count a play or skip a clip.
+    private var generation = 0
+    /// A cold start is waiting for the route to settle; nothing is scheduled yet.
+    private var startPending = false
+
+    /// Paused by an interruption (a call, dictation), due to resume by itself.
+    /// Keep the audio session while this is true.
+    public var isInterrupted: Bool { resumer.isWaiting }
+    /// Playback resumed by itself after an interruption.
+    public var onAutoResumed: (() -> Void)?
 
     public init(
         clips: [Clip],
@@ -94,6 +106,7 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
         self.gapScheduler = GapScheduler(delay: delay, randomGaps: randomGaps,
                                           randomGapLow: randomGapLow, randomGapHigh: randomGapHigh)
         wireSessionObserver()
+        wireResumer()
     }
 
     deinit {
@@ -105,11 +118,14 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
     public func play() {
         // Don't start the engine here — playClip() does it and needs to see
         // engine.isRunning still false to detect a cold start.
-        playNextValid()
         isPlaying = true
+        playNextValid()
     }
 
     public func stop() {
+        resumer.cancel()
+        generation += 1
+        startPending = false
         stopProgressTimer()
         chain.fullStop()
         gapScheduler.cancelPending()
@@ -121,20 +137,36 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
         nextTrackAt = nil
         progressTracker.reset()
         scheduleLost = false
+        gapWaiting = false
     }
 
     public func pause() {
+        resumer.cancel()
+        pausePlayback()
+    }
+
+    private func pausePlayback() {
         gapScheduler.cancelPending()
-        if nextTrackAt != nil {
+        endGapIfElapsed()
+        if gapWaiting {
             // Paused during a gap: cancel scheduled audio, push clip back to queue.
-            if let clip = currentClip { stack.insert(clip, at: 0) }
+            // Without a file the gap follows the last clip, which has played.
+            if currentFile != nil, let clip = currentClip { stack.insert(clip, at: 0) }
+            generation += 1
             chain.playerNode.stop()
             currentFile = nil
             currentClip = nil
             gapWaiting = false
-        } else if chain.playerNode.isPlaying {
+        } else {
+            // The clock stops even if the system already stopped the node.
             progressTracker.pause()
-            chain.playerNode.pause()
+            if startPending {
+                generation += 1
+                startPending = false
+                scheduleLost = true
+            } else if chain.playerNode.isPlaying {
+                chain.playerNode.pause()
+            }
         }
         nextTrackAt = nil
         isPaused = true
@@ -143,13 +175,21 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
 
     public func resume() {
         guard isPaused else { return }
+        resumer.cancel()
+        resumePlayback()
+    }
+
+    private func resumePlayback() {
         isPaused = false
         isPlaying = true
-        if scheduleLost, currentFile != nil, let clip = currentClip {
+        // A stopped engine has dropped what was scheduled.
+        if scheduleLost || !chain.engine.isRunning, currentFile != nil, let clip = currentClip {
             playClip(clip, offset: progressTracker.elapsedSeconds)
         } else if currentFile != nil, progressTracker.isMidTrack {
             chain.start(onError: { [weak self] e in self?.log("[engine] start failed: \(e)") })
+            guard chain.engine.isRunning else { return resumer.engineFailed() }
             chain.playerNode.play()
+            resumer.didStartPlaying()
             progressTracker.resume()
             startProgressTimer()
         } else {
@@ -224,6 +264,9 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
     /// Plays `clip`, starting `offset` seconds in.
     private func playClip(_ clip: Clip, offset: Double = 0) {
         stopProgressTimer()
+        generation += 1
+        let token = generation
+        startPending = false
         chain.playerNode.stop()
         currentFile = nil
         nextTrackAt = nil
@@ -245,6 +288,8 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
             }
             currentFile = file
             currentDuration = duration
+            // Paused again before it starts, it still knows where it was.
+            progressTracker.prepareDuration(duration, offset: offset)
             // A fresh (or just-fully-stopped) engine means the audio session
             // was just activated too — the very first render right after
             // activation can be silent or cut out after a fraction of a
@@ -255,7 +300,8 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
             let coldStart = !chain.engine.isRunning
             chain.start(onError: { [weak self] e in self?.log("[engine] start failed: \(e)") })
             let beginPlayback: () -> Void = { [weak self] in
-                guard let self else { return }
+                guard let self, token == self.generation else { return }
+                self.startPending = false
                 // The warm-up wait can span a route negotiation (e.g.
                 // Bluetooth A2DP) long/disruptive enough that the engine
                 // auto-stops itself in the meantime — re-verify right at the
@@ -264,23 +310,25 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
                 // Playing on a stopped engine raises an Objective-C exception.
                 guard self.chain.engine.isRunning else {
                     self.scheduleLost = true
-                    self.pause()
+                    self.resumer.engineFailed()
                     return
                 }
                 self.applyNextPan()
                 let startFrame = AVAudioFramePosition(offset * file.processingFormat.sampleRate)
-                let frames = max(1, file.length - startFrame)
+                let frames = min(file.length, max(1, file.length - startFrame))
                 self.chain.playerNode.scheduleSegment(file, startingFrame: file.length - frames,
                                                       frameCount: AVAudioFrameCount(frames), at: nil,
                                                       completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                    DispatchQueue.main.async { self?.clipDidFinishPlaying() }
+                    DispatchQueue.main.async { self?.clipDidFinishPlaying(token) }
                 }
                 self.chain.playerNode.play()
+                self.resumer.didStartPlaying()
                 self.progressTracker.beginTrack(duration: duration, offset: offset)
                 self.startProgressTimer()
             }
             if coldStart {
                 log("cold engine start — delaying first playback to let route settle")
+                startPending = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: beginPlayback)
             } else {
                 beginPlayback()
@@ -291,14 +339,18 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
         }
     }
 
-    private func clipDidFinishPlaying() {
-        // A stopped engine also reports its clip as finished. That clip was
-        // cut off, not played: don't count it or move on.
-        if currentFile != nil, !chain.engine.isRunning {
+    private func clipDidFinishPlaying(_ token: Int) {
+        guard token == generation else { return }
+        // A stopped engine also reports its clip as finished, and an
+        // interruption can do so after the pause. That clip was cut off, not
+        // played: don't count it or move on.
+        if currentFile != nil, isPaused || !chain.engine.isRunning {
             log("engine stopped mid-clip — \(diagnosticDescription)")
+            endGapIfElapsed()
+            progressTracker.pause()
             scheduleLost = true
             DispatchQueue.main.asyncAfter(deadline: .now() + AudioEngineChain.restartDelay) { [weak self] in
-                guard let self, self.scheduleLost, self.isPlaying, let clip = self.currentClip else { return }
+                guard let self, token == self.generation, self.scheduleLost, self.isPlaying, let clip = self.currentClip else { return }
                 self.nowPlayingClip = clip
                 self.playClip(clip, offset: self.progressTracker.elapsedSeconds)
             }
@@ -354,6 +406,8 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
                     return
                 }
                 stopProgressTimer()
+                generation += 1
+                let token = generation
                 chain.playerNode.stop()
                 currentFile = nextFile
                 currentDuration = nextDuration
@@ -368,9 +422,10 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
                 }
                 chain.playerNode.scheduleFile(nextFile, at: nil,
                                         completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                    DispatchQueue.main.async { self?.clipDidFinishPlaying() }
+                    DispatchQueue.main.async { self?.clipDidFinishPlaying(token) }
                 }
                 chain.playerNode.play()
+                resumer.didStartPlaying()
                 gapWaiting = true
                 startProgressTimer()
 
@@ -390,6 +445,7 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
             guard self.isPlaying, !self.isPaused else { return }
             self.playNextValid()
         }
+        currentFile = nil
         nextTrackAt = fireAt
         gapWaiting = true
     }
@@ -438,23 +494,24 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             guard let self else { return }
 
-            if self.gapWaiting {
-                // Detect when scheduled audio has actually started playing.
-                guard let fireAt = self.nextTrackAt, Date() >= fireAt else { return }
-                self.gapWaiting = false
-                self.progressTracker.markStarted()
-                // Gap is over — the scheduled clip is now playing. Clear the
-                // countdown target so the timer disappears instead of
-                // freezing at "0s" for the whole clip.
-                DispatchQueue.main.async {
-                    self.nextTrackAt = nil
-                    self.nowPlayingClip = self.currentClip
-                }
-            }
+            self.endGapIfElapsed()
+            guard !self.gapWaiting else { return }
 
             guard let prog = self.progressTracker.currentProgress else { return }
             DispatchQueue.main.async { self.progress = prog }
         }
+    }
+
+    /// Once the gap is over the scheduled clip is playing. Also called when
+    /// pausing: in the background no timer runs to notice, and the clip would
+    /// be taken for one that hasn't started. Clears the countdown target so
+    /// it doesn't freeze at "0s" for the whole clip.
+    private func endGapIfElapsed() {
+        guard gapWaiting, currentFile != nil, let fireAt = nextTrackAt, Date() >= fireAt else { return }
+        gapWaiting = false
+        progressTracker.markStarted(at: fireAt)
+        nextTrackAt = nil
+        nowPlayingClip = currentClip
     }
 
     private func stopProgressTimer() {
@@ -465,36 +522,49 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
 
     // MARK: - Session observer wiring
 
-    private func wireSessionObserver() {
-        sessionObserver.isPlaying = { [weak self] in self?.isPlaying ?? false }
-        sessionObserver.isPaused = { [weak self] in self?.isPaused ?? false }
-        sessionObserver.isNodePlaying = { [weak self] in self?.chain.playerNode.isPlaying ?? false }
+    private func wireResumer() {
+        resumer.isPlaying = { [weak self] in self?.isPlaying ?? false }
+        resumer.pause = { [weak self] in self?.pausePlayback() }
+        resumer.resume = { [weak self] in
+            guard let self else { return false }
+            if self.isPlaying { return true }
+            guard self.isPaused else { return false }
+            // The system may have dropped what was scheduled even if the engine
+            // looks alive; schedule the rest of the clip again.
+            if self.currentFile != nil { self.scheduleLost = true }
+            self.resumePlayback()
+            if self.isPlaying, self.chain.engine.isRunning { return true }
+            if self.isPlaying { self.pausePlayback() }
+            return false
+        }
+        resumer.onResumed = { [weak self] in self?.onAutoResumed?() }
+    }
 
-        sessionObserver.onRouteChangeShouldPause = { [weak self] in
-            DispatchQueue.main.async { self?.pause() }
+    /// Carries on with the same clip where it was, or keeps it for when the
+    /// user or the end of an interruption resumes it.
+    func handleMediaServicesReset() {
+        gapScheduler.cancelPending()
+        endGapIfElapsed()
+        progressTracker.pause()
+        generation += 1
+        startPending = false
+        chain.rebuild()
+        scheduleLost = currentFile != nil
+        guard isPlaying else { return }
+        AudioSessionConfigurator.configureForPlayback()
+        if let clip = currentClip {
+            nowPlayingClip = clip
+            playClip(clip, offset: progressTracker.elapsedSeconds)
+        } else {
+            playNextValid()
         }
-        sessionObserver.onInterruptionBegan = { [weak self] in
-            DispatchQueue.main.async { self?.pause() }
-        }
-        sessionObserver.onInterruptionEndedShouldResume = { [weak self] in
-            // Not just reactivate() — a host that deactivates the session on
-            // every pause (to let other apps un-duck) leaves the category at
-            // whatever deactivate() set (e.g. `.ambient`), which has no
-            // background-audio entitlement. Re-apply the playback category
-            // itself, exactly like the manual-resume path does, or playback
-            // looks fine in the foreground and then silently drops the
-            // instant the app backgrounds.
-            AudioSessionConfigurator.configureForPlayback()
-            DispatchQueue.main.async { self?.resume() }
-        }
+    }
+
+    private func wireSessionObserver() {
         sessionObserver.onMediaServicesReset = { [weak self] in
             guard let self else { return }
             self.log("mediaServicesWereReset — rebuilding audio stack")
-            self.chain.fullStop()
-            AudioSessionConfigurator.configureForPlayback()
-            if self.isPlaying {
-                DispatchQueue.main.async { self.playNextValid() }
-            }
+            self.handleMediaServicesReset()
         }
         sessionObserver.onDidEnterBackground = { [weak self] in
             guard let self else { return }

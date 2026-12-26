@@ -355,7 +355,7 @@ final class AudioClipKitTests: XCTestCase {
                 AVAudioSessionInterruptionOptionKey: AVAudioSession.InterruptionOptions.shouldResume.rawValue,
             ]
         )
-        pumpMainQueue()
+        RunLoop.main.run(until: Date().addingTimeInterval(1)) // it resumes after a beat
 
         XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback,
             "interruption-ended auto-resume must restore the playback category, not just reactivate whatever category is currently set, or background playback silently breaks")
