@@ -74,7 +74,9 @@ public enum AudioSessionConfigurator {
 
     /// Activate the playback-only session (`.playback`) with mixing.
     /// Use whenever the app is going from idle/recording back into playback.
-    public static func configureForPlayback() {
+    /// Returns whether the session is active.
+    @discardableResult
+    public static func configureForPlayback() -> Bool {
         currentIntent = .playback
         #if os(iOS)
         let s = AVAudioSession.sharedInstance()
@@ -83,8 +85,10 @@ public enum AudioSessionConfigurator {
             try s.setActive(true)
         } catch {
             log("configureForPlayback failed: \(error.localizedDescription)")
+            return false
         }
         #endif
+        return true
     }
 
     /// Re-`setActive(true)` without changing category/options. Used by the
