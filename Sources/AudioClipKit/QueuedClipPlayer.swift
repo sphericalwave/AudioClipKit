@@ -75,6 +75,10 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
     private var generation = 0
     /// A cold start is waiting for the route to settle; nothing is scheduled yet.
     private var startPending = false
+    /// Clips that wouldn't open since the last one that did. Without this, a
+    /// repeating queue with nothing playable retries forever and overflows the
+    /// stack.
+    private var unplayable: Set<AnyHashable> = []
 
     /// Paused by an interruption (a call, dictation), due to resume by itself.
     /// Keep the audio session while this is true.
@@ -138,6 +142,7 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
         progressTracker.reset()
         scheduleLost = false
         gapWaiting = false
+        unplayable = []
     }
 
     public func pause() {
@@ -235,18 +240,27 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
     // MARK: - Queue walk
 
     private func consumeNextPlayable() -> Clip? {
-        if isRepeating && stack.isEmpty {
-            stack = randomMode ? allClips.shuffled() : allClips
-        }
-        while !stack.isEmpty {
+        var refilled = false
+        while true {
+            if stack.isEmpty {
+                guard isRepeating, !refilled else { return nil }
+                stack = randomMode ? allClips.shuffled() : allClips
+                refilled = true
+                if stack.isEmpty { return nil }
+            }
             let item = stack.removeFirst()
+            if unplayable.contains(item.clipID) { continue }
             guard let url = item.audioURL(), FileManager.default.fileExists(atPath: url.path) else {
                 log("Skipping clip with no readable audio")
                 continue
             }
             return item
         }
-        return nil
+    }
+
+    private func skipUnplayable(_ clip: Clip) {
+        unplayable.insert(clip.clipID)
+        playNextValid()
     }
 
     private func playNextValid() {
@@ -275,7 +289,7 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
         progressTracker.reset()
 
         guard let url = clip.audioURL() else {
-            playNextValid()
+            skipUnplayable(clip)
             return
         }
 
@@ -283,9 +297,10 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
             let file = try AVAudioFile(forReading: url)
             let duration = Double(file.length) / file.processingFormat.sampleRate
             if duration == 0 {
-                playNextValid()
+                skipUnplayable(clip)
                 return
             }
+            unplayable = []
             currentFile = file
             currentDuration = duration
             // Paused again before it starts, it still knows where it was.
@@ -335,7 +350,7 @@ public final class QueuedClipPlayer<Clip: AudioClip>: ObservableObject {
             }
         } catch {
             log("AVAudioFile init failed (\(url.lastPathComponent)): \(error.localizedDescription)")
-            playNextValid()
+            skipUnplayable(clip)
         }
     }
 
