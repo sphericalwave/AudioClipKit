@@ -2,6 +2,13 @@ import XCTest
 import AVFoundation
 @testable import AudioClipKit
 
+/// Background-priority runs fire timers late, so wait for the outcome instead
+/// of a fixed time.
+private func spinUntil(timeout: Double = 10, _ isDone: () -> Bool) {
+    let end = Date().addingTimeInterval(timeout)
+    while !isDone(), Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+}
+
 /// Playback comes back by itself after another app took the audio (a call,
 /// dictation), and only then. Events are simulated by calling the handlers
 /// the system notifications lead to.
@@ -33,7 +40,8 @@ final class InterruptionResumerTests: XCTestCase {
         }
     }
 
-    private func run(_ seconds: Double = 0.2) {
+    /// Not named `run`: a bare `run()` would call XCTestCase's own.
+    private func spin(_ seconds: Double = 0.2) {
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
 
@@ -42,10 +50,10 @@ final class InterruptionResumerTests: XCTestCase {
         host.resumer.interruptionBegan()
         XCTAssertFalse(host.isPlaying)
         XCTAssertTrue(host.resumer.isWaiting)
-        run()
+        spin()
         XCTAssertFalse(host.isPlaying, "must stay quiet while the other app has the audio")
         host.resumer.interruptionEnded(shouldResume: false)
-        run()
+        spin()
         XCTAssertTrue(host.isPlaying)
         XCTAssertFalse(host.resumer.isWaiting)
         XCTAssertEqual(host.resumedCount, 1)
@@ -56,7 +64,7 @@ final class InterruptionResumerTests: XCTestCase {
         host.userPauses()
         host.resumer.interruptionBegan()
         host.resumer.interruptionEnded(shouldResume: true)
-        run()
+        spin()
         XCTAssertFalse(host.isPlaying)
     }
 
@@ -65,7 +73,7 @@ final class InterruptionResumerTests: XCTestCase {
         host.resumer.interruptionBegan()
         host.userPauses()
         host.resumer.interruptionEnded(shouldResume: true)
-        run()
+        spin()
         XCTAssertFalse(host.isPlaying)
     }
 
@@ -74,7 +82,7 @@ final class InterruptionResumerTests: XCTestCase {
         host.resumer.interruptionBegan()
         host.resumer.interruptionEnded(shouldResume: true)
         host.userPauses()
-        run()
+        spin()
         XCTAssertFalse(host.isPlaying)
     }
 
@@ -86,7 +94,7 @@ final class InterruptionResumerTests: XCTestCase {
         host.resumer.interruptionEnded(shouldResume: true)
         host.resumer.conditionsChanged()
         host.resumer.willEnterForeground()
-        run()
+        spin()
         XCTAssertFalse(host.isPlaying)
     }
 
@@ -96,7 +104,8 @@ final class InterruptionResumerTests: XCTestCase {
         host.onHeadphones = false
         host.resumer.headphonesLost()
         host.resumer.interruptionEnded(shouldResume: true)
-        run()
+        spinUntil { !host.resumer.isWaiting } // out of tries
+        spin()
         XCTAssertFalse(host.isPlaying, "must not play out loud")
         XCTAssertFalse(host.resumer.isWaiting)
     }
@@ -107,10 +116,10 @@ final class InterruptionResumerTests: XCTestCase {
         host.resumer.interruptionBegan()
         host.onHeadphones = false
         host.resumer.interruptionEnded(shouldResume: true)
-        run(0.1)
+        spin(0.1)
         XCTAssertFalse(host.isPlaying)
         host.onHeadphones = true
-        run(0.4)
+        spin(0.4)
         XCTAssertTrue(host.isPlaying)
     }
 
@@ -120,7 +129,7 @@ final class InterruptionResumerTests: XCTestCase {
         host.resumer.didStartPlaying()
         host.resumer.interruptionBegan()
         host.resumer.interruptionEnded(shouldResume: false)
-        run()
+        spin()
         XCTAssertTrue(host.isPlaying)
     }
 
@@ -130,7 +139,7 @@ final class InterruptionResumerTests: XCTestCase {
             host.resumer.interruptionBegan()
             host.time += InterruptionResumer.maxWaitWithoutHint + 1
             host.resumer.interruptionEnded(shouldResume: hint)
-            run()
+            spin()
             XCTAssertEqual(host.isPlaying, hint)
         }
     }
@@ -140,10 +149,10 @@ final class InterruptionResumerTests: XCTestCase {
         host.resumer.interruptionBegan()
         host.resumer.interruptionEnded(shouldResume: false)
         host.resumer.interruptionBegan()
-        run()
+        spin()
         XCTAssertFalse(host.isPlaying)
         host.resumer.interruptionEnded(shouldResume: false)
-        run()
+        spin()
         XCTAssertTrue(host.isPlaying)
         XCTAssertEqual(host.resumedCount, 1)
     }
@@ -152,7 +161,7 @@ final class InterruptionResumerTests: XCTestCase {
         let host = Host()
         host.resumer.interruptionBegan()
         host.resumer.willEnterForeground()
-        run()
+        spin()
         XCTAssertTrue(host.isPlaying)
     }
 
@@ -161,12 +170,12 @@ final class InterruptionResumerTests: XCTestCase {
         let host = Host()
         host.sessionAvailable = false
         host.resumer.engineFailed()
-        run()
+        spin()
         XCTAssertFalse(host.isPlaying)
         XCTAssertTrue(host.resumer.isWaiting)
         host.sessionAvailable = true
         host.resumer.conditionsChanged()
-        run()
+        spin()
         XCTAssertTrue(host.isPlaying)
     }
 }
@@ -242,7 +251,8 @@ final class QueuedPlayerInterruptionTests: XCTestCase {
         try interrupt(player)
         run(0.3)
         player.resumer.interruptionEnded(shouldResume: false)
-        run(2.2)
+        spinUntil { self.finished.count > 1 }
+        run(0.5)
         XCTAssertEqual(finished, [0, 1])
         player.stop()
     }

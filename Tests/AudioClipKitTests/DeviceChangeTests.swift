@@ -71,6 +71,34 @@ final class DeviceChangeTests: XCTestCase {
         player.stop()
     }
 
+    /// A file with a header but no audio, like a half-downloaded recording.
+    private func makeBrokenClip(_ id: Int) throws -> Clip {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
+        try Data([0, 0, 0, 8, 0x66, 0x74, 0x79, 0x70]).write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return Clip(clipID: id, url: url)
+    }
+
+    /// Used to retry forever and overflow the stack.
+    func testRepeatingQueueWithNothingPlayableStops() throws {
+        let player = QueuedClipPlayer(clips: [try makeBrokenClip(8), try makeBrokenClip(9)], delay: 0.1, isRepeating: true)
+        player.play()
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertNil(player.currentClip)
+    }
+
+    func testRepeatingQueueSkipsAnUnplayableClip() throws {
+        let clips = [try makeBrokenClip(9), try makeClips()[0]]
+        let player = QueuedClipPlayer(clips: clips, delay: 0.1, isRepeating: true, randomMode: false)
+        var finished: [AnyHashable] = []
+        player.onClipFinished = { finished.append($0.clipID) }
+        player.play()
+        run(4.5)
+        XCTAssertEqual(finished, [0, 0])
+        XCTAssertTrue(player.isPlaying)
+        player.stop()
+    }
+
     func testSequentialPlayerPausedThroughDeviceChangeStaysOnClip() throws {
         let player = SequentialClipPlayer()
         player.play(try makeClips())
